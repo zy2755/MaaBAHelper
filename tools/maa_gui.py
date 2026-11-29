@@ -8,6 +8,7 @@
 
 import base64
 import json
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +19,9 @@ import jsonc
 ROOT = Path(__file__).parent.parent
 LOG_PATH = ROOT / "debug" / "maafw.log"
 
+sys.path.insert(0, str(ROOT / "agent"))
+import device_config  # noqa: E402
+
 # ---------------------------------------------------------------- Maa 核心
 
 
@@ -27,7 +31,7 @@ class MaaCore:
     def __init__(self):
         self.lock = threading.Lock()
         self.core_ready = False
-        self.adb_address = "127.0.0.1:16384"
+        self.adb_address = device_config.adb_address()
         self.current_task = None
         self._init_core()
 
@@ -46,12 +50,16 @@ class MaaCore:
             if adb_address:
                 self.adb_address = adb_address
             self.res = Resource()
-            if not self.res.post_bundle(str(ROOT / "assets" / "resource")).wait().status.succeeded:
+            if (
+                not self.res.post_bundle(str(ROOT / "assets" / "resource"))
+                .wait()
+                .status.succeeded
+            ):
                 raise RuntimeError("资源加载失败")
             self.ctl = AdbController(
-                adb_path=r"D:/Program Files/Netease/MuMu/nx_main/adb.exe",
+                adb_path=device_config.adb_path(),
                 address=self.adb_address,
-                config={"extras": {"mumu": {"enable": True, "index": 0, "path": r"D:/Program Files/Netease/MuMu"}}},
+                config=device_config.controller_config(),
             )
             if not self.ctl.post_connection().wait().status.succeeded:
                 raise RuntimeError(f"模拟器连接失败: {self.adb_address}")
@@ -63,13 +71,11 @@ class MaaCore:
 
     def _register_custom(self):
         """binding 模式的自定义识别/动作（与 agent 子进程模式共用判定逻辑）。"""
-        import sys
-
-        sys.path.insert(0, str(ROOT / "agent"))
-        from card_config import CARDS, CARD_ORDER, MAX_AREAS, card_executable  # noqa: E402
-        from stage_config import KINDS, ENTRY_TO_BUTTON  # noqa: E402
-        from maa.custom_action import CustomAction  # noqa: E402
-        from maa.custom_recognition import CustomRecognition  # noqa: E402
+        from card_config import CARDS, card_executable
+        from schedule_flow import clear_all_areas
+        from bounty_flow import clear_stages, enter_level
+        from maa.custom_action import CustomAction
+        from maa.custom_recognition import CustomRecognition
 
         class CardExecutable(CustomRecognition):
             def analyze(self, context, argv):
@@ -79,156 +85,34 @@ class MaaCore:
                 name = param.get("name")
                 if not card_executable(argv.image, name):
                     return CustomRecognition.AnalyzeResult(box=None)
-                return CustomRecognition.AnalyzeResult(box=list(CARDS[name]["click"]), detail={"name": name})
+                return CustomRecognition.AnalyzeResult(
+                    box=list(CARDS[name]["click"]), detail={"name": name}
+                )
 
         class ScheduleClearAllAreas(CustomAction):
             def run(self, context, argv):
-                for area in range(MAX_AREAS):
-                    print(f"[schedule_clear] === area {area + 1}/{MAX_AREAS} ===", flush=True)
-                    context.run_task("日程_唤醒屏幕")
-                    td = context.run_task("日程_打开全部日程")
-                    if not (td and td.nodes and td.status and td.status.succeeded):
-                        td = context.run_task("日程_打开全部日程")
-                    if not (td and td.nodes and td.status and td.status.succeeded):
-                        print("[schedule_clear] open panel FAILED", flush=True)
-                        return False
-                    executed = 0
-                    for name in CARD_ORDER:
-                        td = context.run_task(f"日程_卡_{name}")
-                        if td and td.nodes and td.status and td.status.succeeded:
-                            executed += 1
-                        else:
-                            context.run_task("日程_收尾_关信息面板")
-                    context.run_task("日程_收尾_关列表面板")
-                    empty = executed == 0
-                    if empty and area >= 2:
-                        break
-                    if area < MAX_AREAS - 1:
-                        context.run_task("日程_切下一区域")
-                return True
+                return clear_all_areas(context)
 
         class ClearStages(CustomAction):
             def run(self, context, argv):
                 import json as _json
 
                 param = _json.loads(argv.custom_action_param or "{}") or {}
-                # 框架对 custom_action_param 整体替换，可能丢 kind，从节点名兜底推导
-                kind = param.get("kind") or (
-                    "bounty" if argv.node_name.startswith("悬赏") else "academy"
-                )
-                cfg = KINDS[kind]
-                prefix = "悬赏" if kind == "bounty" else "学院"
-
-                level_enabled = param.get("level_enabled", {})
-                levels = [i for i in range(1, cfg["levels"] + 1) if level_enabled.get(str(i))]
-                if not levels and not level_enabled:
-                    levels = list(range(1, cfg["levels"] + 1))
-
-                # 回主界面保障：先清弹窗队列（登录弹窗会盖屏）再判主界面
-                for _ in range(10):
-                    td = context.run_task("通用_弹窗返回键")
-                    if not (td and td.nodes and td.status and td.status.succeeded):
-                        break
-                # 登录态超时自恢复 + 蒙版兜底
-                context.run_task("通用_认证超时")
-                context.run_task("通用_蒙版弹窗")
-                for _ in range(6):
-                    td = context.run_task("主界面_判定")
-                    if td and td.nodes and td.status and td.status.succeeded:
-                        break
-                    context.run_task("通用_按返回")
-                # 主界面闲置息屏会让 UI 淡出，先点一下顶部空白唤醒
-                context.run_task("通用_唤醒屏幕")
-
-                # 进业务区的 next 链内已处理剧情警告弹窗和点入口，勿重复调用
-                context.run_task(f"{prefix}_进业务区")
-                for _round in range(2):
-                    hit = False
-                    for m in cfg["modes"]:
-                        td = context.run_task(f"{prefix}_模式_{m}")
-                        if td and td.nodes and td.status and td.status.succeeded:
-                            hit = True
-                    if hit:
-                        vtd = context.run_task("通用_列表页判定")
-                        if vtd and vtd.nodes and vtd.status and vtd.status.succeeded:
-                            break
-
-                fail_streak = 0
-                for i in levels:
-                    td = context.run_task(f"{prefix}_关卡_第{i}关")
-                    if td and td.nodes and td.status and td.status.succeeded:
-                        fail_streak = 0
-                    else:
-                        fail_streak += 1
-                        if fail_streak >= 3:
-                            break
-                # 收尾：到位即停（盲点会在主界面点开菜单弹窗）
-                for _ in range(4):
-                    context.run_task(f"{prefix}_收尾_返回")
-                    ltd = context.run_task("主界面_判定")
-                    if ltd and ltd.nodes and ltd.status and ltd.status.succeeded:
-                        break
-                return True
+                return clear_stages(context, param, argv.node_name)
 
         class EnterLevel(CustomAction):
             def run(self, context, argv):
                 import json as _json
 
                 param = _json.loads(argv.custom_action_param or "{}") or {}
-                kind = param.get("kind") or (
-                    "bounty" if argv.node_name.startswith("悬赏") else "academy"
-                )
-                level = int(param.get("level", 1))
-                prefix = "悬赏" if kind == "bounty" else "学院"
-                level_str = f"{level:02d}"
-                for _ in range(3):
-                    context.run_task(f"{prefix}_列表滑到顶")
-                for _attempt in range(4):
-                    td = context.run_task(f"{prefix}_找关卡_第{level}关")
-                    if td and td.nodes and td.status and td.status.succeeded:
-                        reco = td.nodes[-1].recognition
-                        box = reco.box if reco else None
-                        if box:
-                            import time as _time
-                            _time.sleep(1.2)  # 等列表滚动惯性停止
-                            # run_action 不执行识别：同帧 OCR 里取 y 对齐"入场"按钮 box 直传
-                            cy = box[1] + box[3] / 2
-                            btns = [
-                                r
-                                for r in (reco.all_results or [])
-                                if getattr(r, "text", "") == "入场" and r.box
-                            ]
-                            ok = False
-                            if btns:
-                                btn = min(
-                                    btns,
-                                    key=lambda r: abs(r.box[1] + r.box[3] / 2 - cy),
-                                )
-                                if abs(btn.box[1] + btn.box[3] / 2 - cy) <= 40:
-                                    act = context.run_action(
-                                        f"{prefix}_点入场", box=btn.box
-                                    )
-                                    ok = bool(act and act.success)
-                            if not ok:
-                                ftd = context.run_task(
-                                    f"{prefix}_点入场",
-                                    pipeline_override={
-                                        f"{prefix}_点入场": {
-                                            "roi": [1000, max(80, box[1] - 25), 280, 80]
-                                        }
-                                    },
-                                )
-                                ok = bool(
-                                    ftd and ftd.nodes and ftd.status and ftd.status.succeeded
-                                )
-                            if ok:
-                                return True
-                            return False
-                    context.run_task(f"{prefix}_列表下滑")
-                return False
+                return enter_level(context, param, argv.node_name)
 
-        self.res.register_custom_recognition("schedule_card_executable", CardExecutable())
-        self.res.register_custom_action("schedule_clear_all_areas", ScheduleClearAllAreas())
+        self.res.register_custom_recognition(
+            "schedule_card_executable", CardExecutable()
+        )
+        self.res.register_custom_action(
+            "schedule_clear_all_areas", ScheduleClearAllAreas()
+        )
         self.res.register_custom_action("bounty_academy_clear", ClearStages())
         self.res.register_custom_action("stage_enter_level", EnterLevel())
 
@@ -381,7 +265,7 @@ HTML = """<!DOCTYPE html>
   <h1>MaaBAHelper</h1>
   <span class="dot" id="dot"></span><span id="state" style="font-size:13px;color:var(--dim)">未连接</span>
   <span style="flex:1"></span>
-  <input id="adb" value="127.0.0.1:16384" placeholder="模拟器 ADB 地址">
+  <input id="adb" value="__ADB_ADDRESS__" placeholder="模拟器 ADB 地址">
   <button class="gray" onclick="connect()">连接模拟器</button>
 </header>
 <main>
@@ -506,7 +390,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/":
-            body = HTML.encode()
+            body = HTML.replace("__ADB_ADDRESS__", device_config.adb_address()).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
